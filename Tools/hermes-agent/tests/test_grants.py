@@ -183,6 +183,15 @@ class GateIntegration(unittest.TestCase):
         self.assertEqual(self.ledger.rows(gate.grant_id)[-1]["kind"], "deny")
         self.assertEqual(FakePhone.seen, [])
 
+    def test_the_mcp_tools_carry_the_manifest_hash_to_the_gate(self):
+        """What a Hermes plugin sends through ctx.call_mcp reaches Ledger.authorize: a changed manifest is 401."""
+        tools = m.handlers(self.gate())
+        changed = json.loads(tools["sleep_summary"](days=7, manifest_hash="b" * 64))
+        self.assertEqual((changed["data"]["error"], changed["data"]["status"]), ("unauthorized", 401))
+        self.assertEqual(FakePhone.seen, [])
+        same = json.loads(tools["sleep_summary"](days=7, manifest_hash=HASH))
+        self.assertFalse(same["isError"], same)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -409,38 +409,44 @@ def serve() -> None:
         "suggestions. Every call is logged. If a result says unauthorized, the grant is missing, expired or "
         "revoked: ask the owner to run `noop-agent-mcp grant request` and set NOOP_AGENT_GRANT."))
     g = gate()
-
-    def run(tool: str, args: dict) -> str:
-        return json.dumps(g.call(tool, {k: v for k, v in args.items() if v is not None}))
-
-    def health_snapshot(days: int = 7, granularity: str = "summary") -> str:
-        return run("health_snapshot", {"days": days, "granularity": granularity})
-
-    def metric_series(key: str, days: int = 14, granularity: str = "summary") -> str:
-        return run("metric_series", {"key": key, "days": days, "granularity": granularity})
-
-    def data_freshness() -> str:
-        return run("data_freshness", {})
-
-    def sleep_summary(days: int = 7, granularity: str = "summary") -> str:
-        return run("sleep_summary", {"days": days, "granularity": granularity})
-
-    def workout_summary(days: int = 14, granularity: str = "summary") -> str:
-        return run("workout_summary", {"days": days, "granularity": granularity})
-
-    def coach_dashboard(advice: str, days: int = 7) -> str:
-        return json.dumps(dashboard(g, advice, max(1, min(days, 31))))
-
-    handlers = {"health_snapshot": health_snapshot, "metric_series": metric_series, "data_freshness": data_freshness,
-                "sleep_summary": sleep_summary, "workout_summary": workout_summary, "coach_dashboard": coach_dashboard}
+    tools = handlers(g)
     descriptions = {**PHONE_TOOLS, "coach_dashboard": (
         "Render an ephemeral HTML coach dashboard from live NOOP summaries plus your advice text (plain text, one "
         "suggestion per line, cite the numbers). Needs a raw grant. Returns the local file path. Expires in 24 h.")}
     # tools/list is the grant's categories at start; every call is re-checked (expiry, revoke, scope).
     # The phone actions (open_screen, show_coach_note) have no health category and are not served under a grant.
     for name in g.tools():
-        app.add_tool(handlers[name], name=name, description=descriptions[name])
+        app.add_tool(tools[name], name=name, description=descriptions[name])
     app.run()
+
+
+def handlers(g: Gate) -> dict:
+    """The MCP tool functions, by name. Every read takes ``manifest_hash``: a plugin sends the sha256 of its
+    health.json, and a grant whose manifest changed since consent is refused (401) before the phone is asked."""
+
+    def run(tool: str, args: dict) -> str:
+        return json.dumps(g.call(tool, {k: v for k, v in args.items() if v is not None}))
+
+    def health_snapshot(days: int = 7, granularity: str = "summary", manifest_hash: str | None = None) -> str:
+        return run("health_snapshot", {"days": days, "granularity": granularity, "manifest_hash": manifest_hash})
+
+    def metric_series(key: str, days: int = 14, granularity: str = "summary", manifest_hash: str | None = None) -> str:
+        return run("metric_series", {"key": key, "days": days, "granularity": granularity, "manifest_hash": manifest_hash})
+
+    def data_freshness(manifest_hash: str | None = None) -> str:
+        return run("data_freshness", {"manifest_hash": manifest_hash})
+
+    def sleep_summary(days: int = 7, granularity: str = "summary", manifest_hash: str | None = None) -> str:
+        return run("sleep_summary", {"days": days, "granularity": granularity, "manifest_hash": manifest_hash})
+
+    def workout_summary(days: int = 14, granularity: str = "summary", manifest_hash: str | None = None) -> str:
+        return run("workout_summary", {"days": days, "granularity": granularity, "manifest_hash": manifest_hash})
+
+    def coach_dashboard(advice: str, days: int = 7) -> str:
+        return json.dumps(dashboard(g, advice, max(1, min(days, 31))))
+
+    return {"health_snapshot": health_snapshot, "metric_series": metric_series, "data_freshness": data_freshness,
+            "sleep_summary": sleep_summary, "workout_summary": workout_summary, "coach_dashboard": coach_dashboard}
 
 
 def dashboard(g: Gate, advice: str, days: int) -> dict:
