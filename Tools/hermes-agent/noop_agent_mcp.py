@@ -30,6 +30,9 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import grants  # noqa: E402
+
 CREDENTIALS = Path(os.environ.get("NOOP_AGENT_CREDENTIALS", Path.home() / ".config/noop-agent/credentials.json"))
 RECEIPTS = Path(os.environ.get("NOOP_AGENT_RECEIPTS", Path.home() / ".local/state/noop-agent/receipts.jsonl"))
 DASH_DIR = Path(os.environ.get("NOOP_AGENT_DASH_DIR", Path(os.environ.get("TMPDIR", "/tmp")) / "noop-coach"))
@@ -149,20 +152,28 @@ def credentials() -> dict:
 
 
 def phone_url(creds: dict) -> str:
-    if os.environ.get("NOOP_AGENT_URL"):
-        return os.environ["NOOP_AGENT_URL"].rstrip("/")
-    host = creds.get("phone_host")
-    if not host:
-        raise PhoneError("credentials have no phone_host")
-    status = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=5, check=True).stdout)
-    for peer in (status.get("Peer") or {}).values():
-        if peer.get("HostName") == host or (peer.get("DNSName") or "").split(".")[0] == host:
-            ips = [ip for ip in peer.get("TailscaleIPs") or [] if "." in ip]
-            if not peer.get("Online", True):
-                raise PhoneError(f"{host} is offline on the tailnet")
-            if ips:
-                return f"http://{ips[0]}:{creds.get('port', PORT)}"
-    raise PhoneError(f"{host} not found on the tailnet")
+    """NOOP_AGENT_URL, else the paired phone's address on the tailnet. Plain http is refused off loopback
+    (#213): set NOOP_AGENT_URL to the phone's https URL, or tunnel it to a loopback port."""
+    url = os.environ.get("NOOP_AGENT_URL", "").rstrip("/")
+    if not url:
+        host = creds.get("phone_host")
+        if not host:
+            raise PhoneError("credentials have no phone_host")
+        status = json.loads(subprocess.run(["tailscale", "status", "--json"], capture_output=True, text=True, timeout=5, check=True).stdout)
+        for peer in (status.get("Peer") or {}).values():
+            if peer.get("HostName") == host or (peer.get("DNSName") or "").split(".")[0] == host:
+                ips = [ip for ip in peer.get("TailscaleIPs") or [] if "." in ip]
+                if not peer.get("Online", True):
+                    raise PhoneError(f"{host} is offline on the tailnet")
+                if ips:
+                    url = f"http://{ips[0]}:{creds.get('port', PORT)}"
+                    break
+        else:
+            raise PhoneError(f"{host} not found on the tailnet")
+    try:
+        return grants.check_transport(url)
+    except grants.GrantError as e:
+        raise PhoneError(str(e))
 
 
 def receipt(**fields) -> None:
@@ -311,11 +322,12 @@ this page holds summaries only, is stored only on your Hermes host and is delete
     return out
 
 
-def gather(phone: Phone, days: int) -> dict:
+def gather(call, days: int) -> dict:
+    """The four summaries the coach page shows, through ``call(tool, args)`` (a Gate's, so each is authorized)."""
     out = {}
     for name, tool, args in [("snapshot", "health_snapshot", {"days": days}), ("sleep", "sleep_summary", {"days": days}),
                              ("freshness", "data_freshness", {}), ("workouts", "workout_summary", {"days": days})]:
-        r = phone.call(tool, args)
+        r = call(tool, args)
         if r["isError"]:
             raise PhoneError(f"{tool}: {r['data'].get('message')}")
         out[name] = r["data"]
@@ -338,70 +350,139 @@ DEMO = {  # synthetic, for public screenshots and tests only
 
 
 # ---------------------------------------------------------------------------------------------
+# Grant gate: every tool call passes here before the phone is contacted (#213-#215)
+# ---------------------------------------------------------------------------------------------
+LEDGER = Path(os.environ.get("NOOP_AGENT_LEDGER", Path.home() / ".local/state/noop-agent/grants.sqlite"))
+
+
+class Gate:
+    """One Hermes-side grant. ``tools()`` is tools/list; ``call`` authorizes against the ledger, reads the phone,
+    returns T1 (digit-free) unless the grant is raw, and appends a read row without values."""
+
+    def __init__(self, ledger: grants.Ledger, grant_id: str | None, phone=None) -> None:
+        self.ledger, self.grant_id = ledger, grant_id
+        self._phone, self._make_phone = None, phone or Phone
+
+    def tools(self) -> list:
+        _, grant = self.ledger.state(self.grant_id) if self.grant_id else (None, None)
+        return grants.listed_tools(grant)
+
+    def phone(self) -> Phone:
+        if self._phone is None:
+            self._phone = self._make_phone()
+        return self._phone
+
+    def call(self, tool: str, args: dict) -> dict:
+        decision = self.ledger.authorize(self.grant_id, tool, args)
+        if isinstance(decision, grants.Refusal):
+            receipt(tool=tool, ok=False, error=decision.code)
+            return decision.envelope()
+        args = {k: v for k, v in args.items() if k != "manifest_hash"}
+        if not decision.raw:
+            args["granularity"] = "summary"
+        try:
+            r = self.phone().call(tool, args)
+        except PhoneError as e:
+            self._phone = None
+            r = {"isError": True, "data": {"error": "phone_unavailable", "message": str(e)}}
+        if not decision.raw:
+            data = dict(grants.to_t1({k: v for k, v in r["data"].items() if k != "_privacy"}))
+            data["_privacy"] = {"tier": "digit-free", "redactions": "applied" if r["data"].get("_privacy") else "none"}
+            r = {"isError": r["isError"], "data": data}
+        self.ledger.append(decision.grant_id, "read", tool, {"ok": not r["isError"], "raw": decision.raw})
+        return r
+
+
+def gate() -> Gate:
+    return Gate(grants.Ledger(LEDGER), os.environ.get("NOOP_AGENT_GRANT") or None)
+
+
+# ---------------------------------------------------------------------------------------------
 # MCP stdio server
 # ---------------------------------------------------------------------------------------------
 def serve() -> None:
     from mcp.server.fastmcp import FastMCP
 
     app = FastMCP("noop", instructions=(
-        "NOOP health data and safe app actions on the owner's phone, over their tailnet. Summaries by default; "
-        "say when data is stale; cite numbers you used; never diagnose; frame advice as non-medical suggestions. "
-        "Every call is logged on the phone. If the phone says no_grant, ask the owner to open NOOP > Settings > "
-        "Advanced > Hermes agent access and tap Allow."))
-    state: dict = {}
-
-    def phone() -> Phone:
-        if "p" not in state:
-            state["p"] = Phone()
-        return state["p"]
+        "NOOP health data on the owner's phone, read through a category grant. Results are in words, without "
+        "numbers, unless the grant is raw; say when data is stale; never diagnose; frame advice as non-medical "
+        "suggestions. Every call is logged. If a result says unauthorized, the grant is missing, expired or "
+        "revoked: ask the owner to run `noop-agent-mcp grant request` and set NOOP_AGENT_GRANT."))
+    g = gate()
 
     def run(tool: str, args: dict) -> str:
-        try:
-            return json.dumps(phone().call(tool, {k: v for k, v in args.items() if v is not None}))
-        except PhoneError as e:
-            state.pop("p", None)
-            return json.dumps({"isError": True, "data": {"error": "phone_unavailable", "message": str(e)}})
+        return json.dumps(g.call(tool, {k: v for k, v in args.items() if v is not None}))
 
-    @app.tool(description=PHONE_TOOLS["health_snapshot"])
     def health_snapshot(days: int = 7, granularity: str = "summary") -> str:
         return run("health_snapshot", {"days": days, "granularity": granularity})
 
-    @app.tool(description=PHONE_TOOLS["metric_series"])
     def metric_series(key: str, days: int = 14, granularity: str = "summary") -> str:
         return run("metric_series", {"key": key, "days": days, "granularity": granularity})
 
-    @app.tool(description=PHONE_TOOLS["data_freshness"])
     def data_freshness() -> str:
         return run("data_freshness", {})
 
-    @app.tool(description=PHONE_TOOLS["sleep_summary"])
     def sleep_summary(days: int = 7, granularity: str = "summary") -> str:
         return run("sleep_summary", {"days": days, "granularity": granularity})
 
-    @app.tool(description=PHONE_TOOLS["workout_summary"])
     def workout_summary(days: int = 14, granularity: str = "summary") -> str:
         return run("workout_summary", {"days": days, "granularity": granularity})
 
-    @app.tool(description=PHONE_TOOLS["open_screen"])
-    def open_screen(screen: str) -> str:
-        return run("open_screen", {"screen": screen})
-
-    @app.tool(description=PHONE_TOOLS["show_coach_note"])
-    def show_coach_note(title: str, body: str) -> str:
-        return run("show_coach_note", {"title": title, "body": body})
-
-    @app.tool(description="Render an ephemeral HTML coach dashboard from live NOOP summaries plus your advice text "
-                          "(plain text, one suggestion per line, cite the numbers). Returns the local file path. Expires in 24 h.")
     def coach_dashboard(advice: str, days: int = 7) -> str:
-        try:
-            path = render_dashboard(gather(phone(), max(1, min(days, 31))), advice)
-            receipt(tool="coach_dashboard", ok=True, path=str(path))
-            return json.dumps({"isError": False, "data": {"path": str(path), "expiresHours": 24}})
-        except PhoneError as e:
-            state.pop("p", None)
-            return json.dumps({"isError": True, "data": {"error": "phone_unavailable", "message": str(e)}})
+        return json.dumps(dashboard(g, advice, max(1, min(days, 31))))
 
+    handlers = {"health_snapshot": health_snapshot, "metric_series": metric_series, "data_freshness": data_freshness,
+                "sleep_summary": sleep_summary, "workout_summary": workout_summary, "coach_dashboard": coach_dashboard}
+    descriptions = {**PHONE_TOOLS, "coach_dashboard": (
+        "Render an ephemeral HTML coach dashboard from live NOOP summaries plus your advice text (plain text, one "
+        "suggestion per line, cite the numbers). Needs a raw grant. Returns the local file path. Expires in 24 h.")}
+    # tools/list is the grant's categories at start; every call is re-checked (expiry, revoke, scope).
+    # The phone actions (open_screen, show_coach_note) have no health category and are not served under a grant.
+    for name in g.tools():
+        app.add_tool(handlers[name], name=name, description=descriptions[name])
     app.run()
+
+
+def dashboard(g: Gate, advice: str, days: int) -> dict:
+    """Render the coach page through the gate. Raw grants only: the page shows numbers."""
+    decision = g.ledger.authorize(g.grant_id, "coach_dashboard", {})
+    if isinstance(decision, grants.Refusal):
+        return decision.envelope()
+    try:
+        path = render_dashboard(gather(g.call, days), advice)
+    except PhoneError as e:
+        return {"isError": True, "data": {"error": "phone_unavailable", "message": str(e)}}
+    receipt(tool="coach_dashboard", ok=True, path=str(path))
+    return {"isError": False, "data": {"path": str(path), "expiresHours": 24}}
+
+
+def grant_cli(argv: list[str]) -> int:
+    """grant request --categories sleep[,heart] --window 60 --manifest-hash H [--raw] [--plugin-id P] [--code-sha S]
+    grant revoke GRANT_ID | grant rows GRANT_ID. Consent is asked on the terminal; no terminal means no grant."""
+    ledger = grants.Ledger(LEDGER)
+    opt = lambda flag: argv[argv.index(flag) + 1] if flag in argv else None  # noqa: E731
+    if argv[:1] == ["request"]:
+        labels = {k: v for k, v in (("plugin_id", opt("--plugin-id")), ("code_sha", opt("--code-sha"))) if v}
+        req = {"categories": (opt("--categories") or "").split(","), "window_min": int(opt("--window") or 0),
+               "raw": "--raw" in argv, "manifest_hash": opt("--manifest-hash"), "labels": labels}
+
+        def consent(text: str) -> bool:
+            if not sys.stdin.isatty():
+                print("no terminal to ask for consent: no grant", file=sys.stderr)
+                return False
+            print(text)
+            return input("Allow? [y/N] ").strip().lower() == "y"
+        try:
+            print(ledger.request(req, consent))
+        except grants.GrantError as e:
+            print(f"refused: {e}", file=sys.stderr)
+            return 1
+        return 0
+    if argv[:1] == ["revoke"] and len(argv) == 2:
+        ledger.revoke(argv[1]); print(f"revoked {argv[1]}"); return 0
+    if argv[:1] == ["rows"] and len(argv) == 2:
+        print(json.dumps(ledger.rows(argv[1]), indent=1)); return 0
+    print(grant_cli.__doc__); return 2
 
 
 def shape(obj, depth=0):
@@ -419,16 +500,20 @@ def main(argv: list[str]) -> int:
     if argv[0] == "call":
         tool = argv[1]
         args = json.loads(argv[2]) if len(argv) > 2 and not argv[2].startswith("--") else {}
-        r = Phone().call(tool, args)
+        r = gate().call(tool, args)
         print(json.dumps(r if "--show" in argv else {"isError": r["isError"], "shape": shape(r["data"]),
                                                       "error": r["data"].get("error"), "privacy": r["data"].get("_privacy")}, indent=1))
         return 1 if r["isError"] else 0
+    if argv[0] == "grant":
+        return grant_cli(argv[1:])
     if argv[0] == "dashboard":
         days = int(argv[argv.index("--days") + 1]) if "--days" in argv else 7
         advice = Path(argv[argv.index("--advice-file") + 1]).read_text() if "--advice-file" in argv else "Advice goes here."
-        data = DEMO if "--demo" in argv else gather(Phone(), days)
-        print(render_dashboard(data, advice))
-        return 0
+        if "--demo" in argv:
+            print(render_dashboard(DEMO, advice)); return 0
+        r = dashboard(gate(), advice, days)
+        print(json.dumps(r, indent=1))
+        return 1 if r["isError"] else 0
     print(__doc__); return 2
 
 

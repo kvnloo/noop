@@ -54,8 +54,9 @@ Hermes (groot) ──stdio MCP──▶ Tools/hermes-agent/noop-agent-mcp ──
 
 | File | Role |
 | --- | --- |
-| `noop-agent-mcp` | stdio MCP server for Hermes: the seven phone tools plus `coach_dashboard` |
-| `noop_agent_mcp.py` | transport, Presidio redaction, receipts, ephemeral dashboard renderer |
+| `noop-agent-mcp` | stdio MCP server for Hermes: the phone read tools the grant covers, plus `coach_dashboard` on a raw grant |
+| `noop_agent_mcp.py` | transport, grant gate, Presidio redaction, receipts, ephemeral dashboard renderer |
+| `grants.py` | category grants, append-only grant ledger, digit-free (T1) scrub, transport check (#213-#215) |
 | `noop_agent_pair.py` | pair / revoke / status using the z0live broker store |
 | `e2e_phone.py` | no-adb end-to-end check; writes structure/latency only |
 | `tests/` | `python -m unittest discover -s tests` |
@@ -66,9 +67,38 @@ Register in the Hermes profile `config.yaml`:
 mcp_servers:
   noop:
     command: /path/to/noop/Tools/hermes-agent/noop-agent-mcp
+    env:
+      NOOP_AGENT_GRANT: g_…   # from `noop-agent-mcp grant request`
     timeout: 60
     connect_timeout: 30
 ```
+
+### Grants (#212-#215)
+
+The bridge serves nothing without a grant. A grant names categories (`sleep, activity, heart, body, vitals,
+nutrition, cycle, mindfulness`), a window (15, 60 or 240 minutes), whether raw values pass, the sha256 of the
+requesting plugin's manifest and unverified labels (`plugin_id`, `code_sha`):
+
+```sh
+noop-agent-mcp grant request --categories sleep --window 60 --manifest-hash <sha256 of health.json> \
+  --plugin-id sleep-regularity            # asks on the terminal; no terminal, no grant
+noop-agent-mcp grant rows g_…             # request / grant / read / deny / revoke rows, no values
+noop-agent-mcp grant revoke g_…
+```
+
+- `tools/list` holds only tools whose categories the grant covers. `metric_series` is checked per metric key.
+  The phone actions are not served under a grant.
+- Out-of-scope calls return `insufficient_scope` (403). Unknown, expired, revoked or manifest-changed grants
+  return `unauthorized` (401). Neither contacts the phone, and both leave a `deny` row.
+- Results are digit-free by default (T1, `^[^0-9]*$`): numbers become words before Hermes sees them.
+  Only a `--raw` grant passes values, and only a raw grant may render `coach_dashboard`.
+- The ledger (`~/.local/state/noop-agent/grants.sqlite`, 0600) is append-only: SQLite triggers abort every
+  UPDATE and DELETE. Rows hold tool names and reasons, never health values.
+- Plain http is refused off loopback. Set `NOOP_AGENT_URL` to the phone's https URL, or tunnel the phone to
+  a loopback port. The tailnet-IP default, `http://100.x:8765`, is refused until the phone serves TLS.
+- Consent text, shown verbatim: "This grant covers everything running in this Hermes profile, not only the
+  plugin that asked. Revoking stops future reads. Copies already made are not recalled." Hermes has no
+  per-plugin MCP identity yet, so a grant cannot be narrower than the profile.
 
 Every phone response passes through Microsoft Presidio (`presidio-analyzer` + spaCy `en_core_web_sm`)
 before Hermes sees it; a regex fallback runs if Presidio is missing and each result reports which
